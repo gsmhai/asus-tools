@@ -1,0 +1,14 @@
+# 离线安装包产物（按需本地打包或发布到 Releases）
+*/*.tar.gz
+dist/
+
+# 构建临时目录与锁文件
+**/.plugin-build.lock
+**/.plugin-build-*/
+
+# Python / 系统缓存
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.swp

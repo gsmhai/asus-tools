@@ -1,0 +1,10 @@
+# 强制路由器脚本、网页与元数据使用 Unix LF 换行，防止 Windows CRLF 破坏软件中心
+*.sh text eol=lf
+*.asp text eol=lf
+*.valid text eol=lf
+version text eol=lf
+config.json.js text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.png binary
+adb binary
