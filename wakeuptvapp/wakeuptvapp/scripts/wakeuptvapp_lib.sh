@@ -5,8 +5,67 @@
 
 LOG_FILE="/tmp/upload/wakeuptvapp_log.txt"
 PID_FILE="/tmp/wakeuptvapp.pid"
+STATE_FILE="/tmp/wakeuptvapp_state"
+TV_STATE_FILE="/tmp/wakeuptvapp_tv_state"
 DAEMON_SCRIPT="/koolshare/scripts/wakeuptvapp_daemon.sh"
 ADB_HOME="/koolshare/configs/wakeuptvapp"
+
+# Load last runtime App state from /tmp/wakeuptvapp_state (RAM only, pure ASCII).
+# Sets APP_STATE_CODE, APP_STATE_TIME, APP_STATE_PID, APP_WAKE_COUNT.
+load_app_state() {
+    APP_STATE_CODE="idle"
+    APP_STATE_TIME=""
+    APP_STATE_PID=""
+    APP_WAKE_COUNT="0"
+    [ -r "$STATE_FILE" ] || return 0
+    local line
+    line=$(head -n 1 "$STATE_FILE" 2>/dev/null | tr -d '\r\n')
+    [ -n "$line" ] || return 0
+    APP_STATE_CODE=$(printf '%s' "$line" | awk -F'|' '{print $1}' | sed 's/[^0-9A-Za-z_-]//g')
+    APP_STATE_TIME=$(printf '%s' "$line" | awk -F'|' '{print $2}' | sed 's/[^0-9:]//g')
+    APP_STATE_PID=$(printf '%s' "$line" | awk -F'|' '{print $3}' | sed 's/[^0-9]//g')
+    APP_WAKE_COUNT=$(printf '%s' "$line" | awk -F'|' '{print $4}' | sed 's/[^0-9]//g')
+    [ -z "$APP_STATE_CODE" ] && APP_STATE_CODE="idle"
+    [ -z "$APP_WAKE_COUNT" ] && APP_WAKE_COUNT="0"
+}
+
+# save_app_state <code> [pid] [inc_wake]
+save_app_state() {
+    local code="$1"
+    local pid="$2"
+    local inc="${3:-0}"
+    local ts count
+    load_app_state
+    count="${APP_WAKE_COUNT:-0}"
+    if [ "$inc" = "1" ]; then
+        count=$((count + 1))
+    fi
+    ts=$(TZ=UTC-8 date '+%H:%M:%S')
+    printf '%s|%s|%s|%s\n' "$code" "$ts" "$pid" "$count" > "$STATE_FILE" 2>/dev/null
+}
+
+# TV online timestamps (RAM only): first_seen_epoch|last_seen_epoch
+# first_seen is set on the offline->online transition and kept until offline;
+# last_seen is refreshed on every successful ping, shown only after going offline.
+load_tv_state() {
+    TV_ONLINE_SINCE=""
+    TV_LAST_SEEN=""
+    [ -r "$TV_STATE_FILE" ] || return 0
+    local line
+    line=$(head -n 1 "$TV_STATE_FILE" 2>/dev/null | tr -d '\r\n')
+    [ -n "$line" ] || return 0
+    TV_ONLINE_SINCE=$(printf '%s' "$line" | awk -F'|' '{print $1}' | sed 's/[^0-9]//g')
+    TV_LAST_SEEN=$(printf '%s' "$line" | awk -F'|' '{print $2}' | sed 's/[^0-9]//g')
+}
+
+save_tv_state() {
+    local first="$1" last="$2"
+    printf '%s|%s\n' "$first" "$last" > "$TV_STATE_FILE" 2>/dev/null
+}
+
+clear_tv_state() {
+    rm -f "$TV_STATE_FILE" 2>/dev/null
+}
 
 # Ensure adb stores its RSA keys in writable persistent JFFS storage instead of
 # read-only "//.android", and disable mDNS/OpenScreen/libusb/USB/emulator subsystems
@@ -52,9 +111,17 @@ trim_log() {
 }
 
 wst_log() {
+    # Global 「日志开关」: when off, no log line is written at all.
+    [ "${LOG_ENABLED:-1}" = "1" ] || return 0
     mkdir -p /tmp/upload
     echo "[$(TZ=UTC-8 date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"
     trim_log
+}
+
+# Verbose-only log: only written when the page's 「详细日志」 checkbox is on.
+wst_vlog() {
+    [ "${VERBOSE:-0}" = "1" ] || return 0
+    wst_log "$@"
 }
 
 sanitize_target() {
@@ -70,13 +137,16 @@ sanitize_num() {
 }
 
 load_conf() {
-    local t p i pi e v
+    local t p i pi e v a vb le
     t=$(sanitize_target "$(dbus get wakeuptvapp_target)")
     p=$(sanitize_pkg "$(dbus get wakeuptvapp_package)")
     i=$(sanitize_num "$(dbus get wakeuptvapp_interval)")
     pi=$(sanitize_num "$(dbus get wakeuptvapp_ping_interval)")
     e=$(sanitize_num "$(dbus get wakeuptvapp_enable)")
     v=$(dbus get softcenter_module_wakeuptvapp_version | tr -d '\r\n ')
+    a=$(sanitize_num "$(dbus get wakeuptvapp_autostart)")
+    vb=$(sanitize_num "$(dbus get wakeuptvapp_verbose)")
+    le=$(sanitize_num "$(dbus get wakeuptvapp_log_enabled)")
 
     TARGET="${t:-192.168.50.10:5555}"
     PKG="${p:-com.example.tv}"
@@ -84,12 +154,18 @@ load_conf() {
     PING_INTERVAL="${pi:-30}"
     ENABLE="${e:-0}"
     VERSION="${v:-}"
+    AUTOSTART="${a:-1}"
+    VERBOSE="${vb:-0}"
+    LOG_ENABLED="${le:-1}"
 
     [ "$INTERVAL" -lt 1 ] 2>/dev/null && INTERVAL=1
     [ "$INTERVAL" -gt 1440 ] 2>/dev/null && INTERVAL=1440
     [ "$PING_INTERVAL" -lt 5 ] 2>/dev/null && PING_INTERVAL=5
     [ "$PING_INTERVAL" -gt 3600 ] 2>/dev/null && PING_INTERVAL=3600
     [ "$ENABLE" != "1" ] && ENABLE="0"
+    [ "$AUTOSTART" != "1" ] && AUTOSTART="0"
+    [ "$VERBOSE" != "1" ] && VERBOSE="0"
+    [ "$LOG_ENABLED" != "1" ] && LOG_ENABLED="0"
 }
 
 find_adb() {
@@ -148,34 +224,61 @@ get_port() {
 
 daemon_running() {
     local pid
+    DAEMON_PID=""
     if [ -f "$PID_FILE" ]; then
         pid=$(sanitize_num "$(cat "$PID_FILE" 2>/dev/null)")
         if [ -n "$pid" ] && kill -0 "$pid" >/dev/null 2>&1; then
             if [ ! -r "/proc/$pid/cmdline" ] || tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "wakeuptvapp_daemon"; then
+                DAEMON_PID="$pid"
                 return 0
             fi
         fi
+    fi
+    # Fallback scan in case PID file is missing/stale while daemon is alive.
+    pid=$(ps 2>/dev/null | grep "wakeuptvapp_daemon.sh" | grep -v grep | awk '{print $1}' | head -n 1)
+    pid=$(sanitize_num "$pid")
+    if [ -n "$pid" ] && [ "$pid" != "$$" ] && kill -0 "$pid" >/dev/null 2>&1; then
+        DAEMON_PID="$pid"
+        echo "$pid" > "$PID_FILE" 2>/dev/null
+        return 0
     fi
     return 1
 }
 
 stop_daemon() {
-    local pid
+    local pid i
     if [ -f "$PID_FILE" ]; then
         pid=$(sanitize_num "$(cat "$PID_FILE" 2>/dev/null)")
-        [ -n "$pid" ] && kill "$pid" >/dev/null 2>&1
+        if [ -n "$pid" ] && [ "$pid" != "$$" ]; then
+            kill "$pid" >/dev/null 2>&1
+            i=0
+            while [ "$i" -lt 10 ] && kill -0 "$pid" >/dev/null 2>&1; do
+                i=$((i + 1))
+                sleep 1 2>/dev/null || break
+                break
+            done
+            kill -9 "$pid" >/dev/null 2>&1
+        fi
         rm -f "$PID_FILE"
     fi
     for pid in $(ps 2>/dev/null | grep "wakeuptvapp_daemon.sh" | grep -v grep | awk '{print $1}'); do
-        [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" >/dev/null 2>&1
+        if [ -n "$pid" ] && [ "$pid" != "$$" ]; then
+            kill "$pid" >/dev/null 2>&1
+            kill -9 "$pid" >/dev/null 2>&1
+        fi
     done
+    save_app_state "stopped" "" 0
 }
 
 start_daemon_bg() {
     mkdir -p /tmp/upload
+    # IMPORTANT: Use -a (--startas), NOT -x (--exec), with /bin/sh!
+    # Debian start-stop-daemon 1.9.18 with -x /bin/sh sees existing /bin/sh processes
+    # (including this config script itself) and silently refuses to start the daemon.
     if [ -x /koolshare/bin/start-stop-daemon ]; then
-        /koolshare/bin/start-stop-daemon -S -b -m -p "$PID_FILE" -x /bin/sh -- "$DAEMON_SCRIPT" run >/dev/null 2>&1
-    else
+        /koolshare/bin/start-stop-daemon -S -q -b -m -p "$PID_FILE" -a /bin/sh -- "$DAEMON_SCRIPT" run >/dev/null 2>&1
+    fi
+    if ! daemon_running; then
         /bin/sh "$DAEMON_SCRIPT" run </dev/null >/dev/null 2>&1 &
         echo "$!" > "$PID_FILE"
     fi
@@ -207,7 +310,7 @@ adb_connect() {
     local out dev_line
     setup_adb_env
     out=$("$adb_bin" connect "$dev" </dev/null 2>&1 | tr -d '\r')
-    wst_log "adb connect $dev => $(printf '%s' "$out" | tr '\n' ' ')"
+    wst_vlog "adb connect $dev => $(printf '%s' "$out" | tr '\n' ' ')"
 
     # If the adb server crashed or was started earlier with stale env, restart cleanly once.
     if echo "$out" | grep -Eq "protocol fault|cannot connect to daemon|daemon still not running"; then
@@ -218,7 +321,7 @@ adb_connect() {
         rm -f /tmp/adb.0.log /tmp/adb.*.log 2>/dev/null
         sleep 1
         out=$("$adb_bin" connect "$dev" </dev/null 2>&1 | tr -d '\r')
-        wst_log "adb connect (重试) $dev => $(printf '%s' "$out" | tr '\n' ' ')"
+        wst_vlog "adb connect (重试) $dev => $(printf '%s' "$out" | tr '\n' ' ')"
     fi
 
     if ! echo "$out" | grep -q "connected"; then
@@ -228,7 +331,7 @@ adb_connect() {
 
     dev_line=$("$adb_bin" devices </dev/null 2>&1 | tr -d '\r' | grep "$dev" | head -n 1)
     if [ -n "$dev_line" ]; then
-        wst_log "adb devices 匹配 => $dev_line"
+        wst_vlog "adb devices 匹配 => $dev_line"
         if echo "$dev_line" | grep -q "unauthorized"; then
             wst_log "TV ($dev) 当前为 unauthorized（未授权），请在电视屏幕上勾选【一律允许】并点击允许调试后重试（密钥目录: $ANDROID_USER_HOME）"
             return 2
@@ -247,15 +350,18 @@ app_running() {
     local dev="$2"
     local pkg="$3"
     local out
+    APP_PID=""
     setup_adb_env
     out=$("$adb_bin" -s "$dev" shell "pidof $pkg" </dev/null 2>/dev/null | tr -d '\r\n')
     if [ -n "$out" ]; then
-        wst_log "pidof $pkg => $out"
+        APP_PID=$(printf '%s' "$out" | awk '{print $1}' | sed 's/[^0-9]//g')
+        wst_vlog "pidof $pkg => $out"
         return 0
     fi
     out=$("$adb_bin" -s "$dev" shell "ps -A | grep $pkg | grep -v grep" </dev/null 2>/dev/null | tr -d '\r\n')
     if [ -n "$out" ]; then
-        wst_log "ps 匹配 $pkg => 运行中"
+        APP_PID=$(printf '%s' "$out" | awk '{print $2}' | sed 's/[^0-9]//g')
+        wst_vlog "ps 匹配 $pkg => 运行中 (PID=${APP_PID:-unknown})"
         return 0
     fi
     return 1
@@ -268,32 +374,40 @@ ensure_app() {
     if ! probe_adb; then
         wst_log "adb 检查失败 [$ADB_STATE]: $ADB_DETAIL"
         if [ "$ADB_STATE" = "missing" ]; then
-            wst_log "提示：路由器固件默认不含 adb（架构 $(uname -m)），请放入对应架构静态版 adb 到 /koolshare/bin/adb 并执行 chmod 755 /koolshare/bin/adb"
+            wst_log "提示：未找到 adb（路由器架构 $(uname -m)），请将兼容静态版 adb 放到 /koolshare/bin/adb 并执行 chmod 755 /koolshare/bin/adb"
         fi
-        return 1
+        save_app_state "adb_error" "" 0
+        return 2
     fi
-    wst_log "adb 就绪: $ADB_PATH ($ADB_DETAIL | HOME=$HOME)"
+    wst_vlog "adb 就绪: $ADB_PATH ($ADB_DETAIL | HOME=$HOME)"
 
     adb_connect "$ADB_PATH" "$TARGET"
     conn_rc=$?
     if [ "$conn_rc" -eq 2 ]; then
+        save_app_state "unauthorized" "" 0
         return 1
     elif [ "$conn_rc" -ne 0 ]; then
         wst_log "adb 连接 $TARGET 失败（请确认 TV 已开启网络 ADB 调试，且端口为 $(get_port "$TARGET")）"
+        save_app_state "connect_fail" "" 0
         return 1
     fi
 
     if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
-        wst_log "$PKG 已在运行（前台或后台），无需拉起"
+        wst_vlog "$PKG 已在运行（前台或后台，PID=${APP_PID:-unknown}），无需拉起"
+        save_app_state "running" "$APP_PID" 0
     else
-        wst_log "$PKG 未运行，正在通过 monkey 拉起..."
+        wst_vlog "未检测到 $PKG 进程运行，准备拉起"
+        wst_vlog "执行拉起命令: monkey -p $PKG -c android.intent.category.LAUNCHER 1"
         launch_out=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
-        wst_log "monkey 输出: $launch_out"
+        wst_vlog "monkey 输出: $launch_out"
         sleep 2
         if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
-            wst_log "$PKG 启动成功"
+            wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown})，进程已在运行"
+            save_app_state "woken" "$APP_PID" 1
         else
-            wst_log "$PKG 启动失败，请检查包名或 TV 端 adb 调试授权弹窗"
+            wst_log "拉起 $PKG 失败：等待 2 秒后仍未检测到进程运行"
+            wst_vlog "拉起失败细节: monkey 输出=$launch_out；请检查包名是否正确、TV 端 adb 调试授权弹窗是否已允许"
+            save_app_state "launch_fail" "" 0
             return 1
         fi
     fi
@@ -332,6 +446,7 @@ check_once() {
 
     if ! ping_tv "$host"; then
         wst_log "TV ping 检测: $host 不通（离线或 IP 不正确），跳过 adb 检测"
+        save_app_state "tv_offline" "" 0
         if ! probe_adb; then
             wst_log "补充诊断 - adb 状态: $ADB_STATE ($ADB_DETAIL)"
         fi

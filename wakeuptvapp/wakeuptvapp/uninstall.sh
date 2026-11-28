@@ -23,6 +23,8 @@ rm -f /koolshare/scripts/uninstall_${module}.sh
 rm -f /koolshare/webs/Module_${module}.asp
 rm -f /koolshare/res/icon-${module}.png
 rm -f /tmp/${module}.pid
+rm -f /tmp/${module}_state
+rm -f /tmp/${module}_tv_state
 rm -f /tmp/upload/${module}_log.txt
 
 # Remove plugin config keys and software center registration keys.

@@ -6,7 +6,7 @@
 DIR=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 module="wakeuptvapp"
 TITLE="唤醒电视APP"
-DESCR="检测 Android TV 上线后自动拉起 com.example.tv"
+DESCR="检测Android TV上APP并启动拉起"
 
 log_msg() {
     echo "【$(TZ=UTC-8 date '+%Y年%m月%d日 %H:%M:%S')】: $*"
@@ -27,7 +27,7 @@ platform_test() {
 install_now() {
     local PLVER OLD_ENABLE
     PLVER=$(tr -d '\r\n ' < "$DIR/version" 2>/dev/null)
-    [ -z "$PLVER" ] && PLVER="1.0.0"
+    [ -z "$PLVER" ] && PLVER="1.0.1"
 
     # Stop any running daemon and stale adb server before replacing files on upgrade.
     OLD_ENABLE=$(dbus get "${module}_enable")
@@ -70,6 +70,9 @@ install_now() {
     [ -z "$(dbus get ${module}_interval)" ] && dbus set ${module}_interval="3"
     [ -z "$(dbus get ${module}_ping_interval)" ] && dbus set ${module}_ping_interval="30"
     [ -z "$(dbus get ${module}_enable)" ] && dbus set ${module}_enable="0"
+    [ -z "$(dbus get ${module}_autostart)" ] && dbus set ${module}_autostart="1"
+    [ -z "$(dbus get ${module}_verbose)" ] && dbus set ${module}_verbose="0"
+    [ -z "$(dbus get ${module}_log_enabled)" ] && dbus set ${module}_log_enabled="1"
 
     dbus set "${module}_version=${PLVER}"
     dbus set "softcenter_module_${module}_name=${module}"
