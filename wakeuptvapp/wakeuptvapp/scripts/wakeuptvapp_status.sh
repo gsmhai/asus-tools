@@ -14,7 +14,7 @@ esac
 . /koolshare/scripts/wakeuptvapp_lib.sh
 
 emit_snapshot() {
-    local daemon_state device_state host safe_target safe_pkg safe_ver safe_ms payload
+    local daemon_state device_state host safe_target safe_pkg safe_ver safe_ms safe_act payload
     local safe_tv_first safe_tv_last
 
     load_conf
@@ -51,16 +51,17 @@ emit_snapshot() {
     [ -z "$safe_tv_last" ] && safe_tv_last="0"
 
     safe_target=$(printf '%s' "$TARGET" | tr -d '\r\n@"\\')
-    safe_pkg=$(printf '%s' "$PKG" | tr -d '\r\n@"\\')
+    safe_pkg=$(printf '%s' "$PKG_RAW" | tr -d '\r\n@"\\')
     safe_ver=$(printf '%s' "$VERSION" | tr -d '\r\n@"\\')
     safe_ms=$(printf '%s' "$PING_MS" | tr -d '\r\n@"\\')
+    safe_act=$(printf '%s' "$SAVED_ACTIVITY" | tr -d '\r\n@"\\')
 
     # Fields:
     # 0=enable 1=target 2=pkg 3=interval 4=ping_interval 5=version 6=reserved
     # 7=daemon 8=device 9=ping_ms 10=reserved 11=daemon_pid
     # 12=app_code 13=app_time 14=app_pid 15=wake_count 16=autostart 17=verbose 18=log_enabled
-    # 19=tv_first_seen_epoch 20=tv_last_seen_epoch
-    payload="${ENABLE}@@${safe_target}@@${safe_pkg}@@${INTERVAL}@@${PING_INTERVAL}@@${safe_ver}@@@@${daemon_state}@@${device_state}@@${safe_ms}@@@@${DAEMON_PID}@@${APP_STATE_CODE}@@${APP_STATE_TIME}@@${APP_STATE_PID}@@${APP_WAKE_COUNT}@@${AUTOSTART}@@${VERBOSE}@@${LOG_ENABLED}@@${safe_tv_first}@@${safe_tv_last}"
+    # 19=tv_first_seen_epoch 20=tv_last_seen_epoch 21=saved_activity
+    payload="${ENABLE}@@${safe_target}@@${safe_pkg}@@${INTERVAL}@@${PING_INTERVAL}@@${safe_ver}@@@@${daemon_state}@@${device_state}@@${safe_ms}@@@@${DAEMON_PID}@@${APP_STATE_CODE}@@${APP_STATE_TIME}@@${APP_STATE_PID}@@${APP_WAKE_COUNT}@@${AUTOSTART}@@${VERBOSE}@@${LOG_ENABLED}@@${safe_tv_first}@@${safe_tv_last}@@${safe_act}"
     http_response "$payload"
 }
 

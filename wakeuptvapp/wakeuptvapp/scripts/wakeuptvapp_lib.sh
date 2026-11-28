@@ -129,7 +129,8 @@ sanitize_target() {
 }
 
 sanitize_pkg() {
-    printf '%s' "$1" | tr -d '\r\n' | sed 's/[^0-9A-Za-z._-]//g'
+    # Allow package name or optional explicit component "pkg/activity".
+    printf '%s' "$1" | tr -d '\r\n' | sed 's/[^0-9A-Za-z._\/-]//g'
 }
 
 sanitize_num() {
@@ -137,9 +138,10 @@ sanitize_num() {
 }
 
 load_conf() {
-    local t p i pi e v a vb le
+    local t p act i pi e v a vb le
     t=$(sanitize_target "$(dbus get wakeuptvapp_target)")
     p=$(sanitize_pkg "$(dbus get wakeuptvapp_package)")
+    act=$(sanitize_pkg "$(dbus get wakeuptvapp_activity)")
     i=$(sanitize_num "$(dbus get wakeuptvapp_interval)")
     pi=$(sanitize_num "$(dbus get wakeuptvapp_ping_interval)")
     e=$(sanitize_num "$(dbus get wakeuptvapp_enable)")
@@ -149,7 +151,43 @@ load_conf() {
     le=$(sanitize_num "$(dbus get wakeuptvapp_log_enabled)")
 
     TARGET="${t:-192.168.50.10:5555}"
-    PKG="${p:-com.example.tv}"
+    PKG_RAW="${p:-com.example.tv}"
+    case "$PKG_RAW" in
+        */*)
+            PKG=$(printf '%s' "$PKG_RAW" | cut -d/ -f1)
+            if [ -n "$(printf '%s' "$PKG_RAW" | cut -d/ -f2-)" ]; then
+                EXPLICIT_COMP="$PKG_RAW"
+            else
+                EXPLICIT_COMP=""
+            fi
+            ;;
+        *)
+            PKG="$PKG_RAW"
+            EXPLICIT_COMP=""
+            ;;
+    esac
+    [ -z "$PKG" ] && PKG="com.example.tv"
+
+    # Saved/cached launch component (pkg/activity). Only keep if it belongs to current PKG.
+    SAVED_ACTIVITY=""
+    if [ -n "$act" ]; then
+        case "$act" in
+            "${PKG}/"*)
+                if [ -n "$(printf '%s' "$act" | cut -d/ -f2-)" ]; then
+                    SAVED_ACTIVITY="$act"
+                fi
+                ;;
+            */*)
+                # Belongs to a different package; ignore stale entry.
+                SAVED_ACTIVITY=""
+                ;;
+            *)
+                # Bare activity class name; attach current package.
+                SAVED_ACTIVITY="${PKG}/${act}"
+                ;;
+        esac
+    fi
+
     INTERVAL="${i:-3}"
     PING_INTERVAL="${pi:-30}"
     ENABLE="${e:-0}"
@@ -304,10 +342,35 @@ device_online() {
     ping_tv "$host"
 }
 
+adb_disconnect_quiet() {
+    local dev="$1"
+    local adb_bin
+    [ -z "$dev" ] && return 0
+    adb_bin=$(find_adb 2>/dev/null) || return 0
+    setup_adb_env
+    "$adb_bin" disconnect "$dev" </dev/null >/dev/null 2>&1 || true
+}
+
+adb_shell_alive() {
+    local adb_bin="$1"
+    local dev="$2"
+    local out
+    ADB_PROBE_ERR=""
+    out=$("$adb_bin" -s "$dev" shell "echo __wst_ok__" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+    if echo "$out" | grep -q "__wst_ok__"; then
+        return 0
+    fi
+    ADB_PROBE_ERR="$out"
+    if echo "$out" | grep -q "unauthorized"; then
+        return 2
+    fi
+    return 1
+}
+
 adb_connect() {
     local adb_bin="$1"
     local dev="$2"
-    local out dev_line
+    local out dev_line probe_rc
     setup_adb_env
     out=$("$adb_bin" connect "$dev" </dev/null 2>&1 | tr -d '\r')
     wst_vlog "adb connect $dev => $(printf '%s' "$out" | tr '\n' ' ')"
@@ -337,12 +400,43 @@ adb_connect() {
             return 2
         fi
         if echo "$dev_line" | grep -q "offline"; then
-            wst_log "TV ($dev) 当前在 adb 中显示 offline，尝试重新连接..."
+            wst_log "TV ($dev) 当前在 adb 中显示 offline，断开重连..."
             "$adb_bin" disconnect "$dev" </dev/null >/dev/null 2>&1
-            return 1
+            sleep 1
+            out=$("$adb_bin" connect "$dev" </dev/null 2>&1 | tr -d '\r')
+            wst_vlog "adb connect (offline 重连) $dev => $(printf '%s' "$out" | tr '\n' ' ')"
+            echo "$out" | grep -q "connected" || return 1
         fi
     fi
-    return 0
+
+    # Verify the TCP transport is actually alive (after TV reboot, adb server may
+    # keep a dead socket and report "already connected").
+    adb_shell_alive "$adb_bin" "$dev"
+    probe_rc=$?
+    if [ "$probe_rc" -eq 0 ]; then
+        return 0
+    elif [ "$probe_rc" -eq 2 ]; then
+        wst_log "TV ($dev) 当前为 unauthorized（未授权），请在电视屏幕上勾选【一律允许】并点击允许调试后重试"
+        return 2
+    fi
+
+    wst_log "检测到 $dev 的 adb 连接已失效 (${ADB_PROBE_ERR:-无响应})，断开并重新建立连接..."
+    "$adb_bin" disconnect "$dev" </dev/null >/dev/null 2>&1
+    sleep 1
+    out=$("$adb_bin" connect "$dev" </dev/null 2>&1 | tr -d '\r')
+    wst_vlog "adb connect (失效重连) $dev => $(printf '%s' "$out" | tr '\n' ' ')"
+    echo "$out" | grep -q "connected" || return 1
+
+    adb_shell_alive "$adb_bin" "$dev"
+    probe_rc=$?
+    if [ "$probe_rc" -eq 0 ]; then
+        return 0
+    elif [ "$probe_rc" -eq 2 ]; then
+        wst_log "TV ($dev) 当前为 unauthorized（未授权），请在电视屏幕上勾选【一律允许】并点击允许调试后重试"
+        return 2
+    fi
+    wst_log "adb 重连 $dev 后 shell 仍无响应 (${ADB_PROBE_ERR:-无响应})"
+    return 1
 }
 
 app_running() {
@@ -367,8 +461,99 @@ app_running() {
     return 1
 }
 
+# Emit additional auto-discovered Activity components (one per line) for any package
+# via Android intent resolvers and dumpsys package, excluding disabledComponents and
+# any components already tried in the fast-path phase.
+resolve_fallback_candidates() {
+    local adb_bin="$1"
+    local dev="$2"
+    local pkg="$3"
+    local skip_list="$4"
+    local raw_list dump_txt disabled_list c
+
+    # 1. Standard Android intent resolvers (with -a android.intent.action.MAIN)
+    raw_list=""
+    for c in \
+        "$("$adb_bin" -s "$dev" shell "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER $pkg" </dev/null 2>/dev/null | tr -d '\r' | grep -F "$pkg/" | tail -n 1 | awk '{print $1}')" \
+        "$("$adb_bin" -s "$dev" shell "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg" </dev/null 2>/dev/null | tr -d '\r' | grep -F "$pkg/" | tail -n 1 | awk '{print $1}')" \
+        "$("$adb_bin" -s "$dev" shell "cmd package resolve-activity --brief -a android.intent.action.MAIN $pkg" </dev/null 2>/dev/null | tr -d '\r' | grep -F "$pkg/" | tail -n 1 | awk '{print $1}')"; do
+        [ -n "$c" ] && raw_list="${raw_list}${c}
+"
+    done
+
+    # 2. Parse dumpsys package: collect disabledComponents and all declared Activities.
+    dump_txt=$("$adb_bin" -s "$dev" shell "dumpsys package $pkg" </dev/null 2>/dev/null | tr -d '\r')
+    disabled_list=$(printf '%s\n' "$dump_txt" | awk '/disabledComponents:/{f=1; next} f && /:/{f=0; next} f && /^[ \t]+[A-Za-z0-9_.$]+$/{print $1}' | tr '\n' ' ')
+
+    # Prioritize MainActivity / Splash / Launch / Home activities, then Activity Resolver Table, then all *Activity*
+    raw_list="${raw_list}$(printf '%s\n' "$dump_txt" | grep -Eo "${pkg}/[A-Za-z0-9_.$]*MainActivity[A-Za-z0-9_.$]*")
+"
+    raw_list="${raw_list}$(printf '%s\n' "$dump_txt" | grep -Eo "${pkg}/[A-Za-z0-9_.$]*(Splash|Launch|Home|Start)Activity[A-Za-z0-9_.$]*")
+"
+    raw_list="${raw_list}$(printf '%s\n' "$dump_txt" | awk '/Activity Resolver Table:/{f=1} /Receiver Resolver Table:|Service Resolver Table:|Registered ContentProviders:|Domain verification status:/{f=0} f' | grep -Eo "${pkg}/[A-Za-z0-9_.$]+")
+"
+    raw_list="${raw_list}$(printf '%s\n' "$dump_txt" | grep -Eo "${pkg}/[A-Za-z0-9_.$]*Activity[A-Za-z0-9_.$]*")
+"
+
+    # Filter out disabled or already-tried components and deduplicate while preserving priority order.
+    printf '%s\n' "$raw_list" | awk -v pkg="$pkg" -v dis="$disabled_list" -v skips="$skip_list" '
+        function mark_seen(c,   idx, cls, full) {
+            if (c == "") return
+            seen[c] = 1
+            idx = index(c, "/")
+            if (idx > 0) {
+                cls = substr(c, idx + 1)
+                if (substr(cls, 1, 1) == ".") full = pkg cls
+                else full = cls
+                seen[pkg "/" full] = 1
+            }
+        }
+        BEGIN {
+            n = split(dis, arr, " ")
+            for (i = 1; i <= n; i++) {
+                if (arr[i] != "") disabled[arr[i]] = 1
+            }
+            m = split(skips, sarr, " ")
+            for (i = 1; i <= m; i++) {
+                mark_seen(sarr[i])
+            }
+        }
+        $0 == "" { next }
+        {
+            comp = $0
+            sub(/^[ \t]+/, "", comp)
+            sub(/[ \t]+$/, "", comp)
+            if (index(comp, "/") == 0) next
+            cls = substr(comp, index(comp, "/") + 1)
+            if (substr(cls, 1, 1) == ".") full = pkg cls
+            else full = cls
+            if (disabled[full] || disabled[comp]) next
+            norm = pkg "/" full
+            if (seen[comp] || seen[norm]) next
+            seen[comp] = 1
+            seen[norm] = 1
+            print comp
+        }
+    '
+}
+
+try_am_start() {
+    local adb_bin="$1"
+    local dev="$2"
+    local comp="$3"
+    local rc
+    wst_vlog "尝试启动组件: am start -n $comp"
+    LAUNCH_OUT=$("$adb_bin" -s "$dev" shell "am start -n $comp" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+    rc=$?
+    wst_vlog "am start ($comp) 输出: $LAUNCH_OUT"
+    if [ "$rc" -eq 0 ] && ! echo "$LAUNCH_OUT" | grep -Eq "Error:|Exception|does not exist|Permission Denial|unable to resolve"; then
+        return 0
+    fi
+    return 1
+}
+
 ensure_app() {
-    local conn_rc launch_out
+    local conn_rc boot_done pm_path fast_list candidates comp tried_comp main_comp am_ok pkg_hint last_am_err launch_rc
     load_conf
     setup_adb_env
     if ! probe_adb; then
@@ -387,8 +572,16 @@ ensure_app() {
         save_app_state "unauthorized" "" 0
         return 1
     elif [ "$conn_rc" -ne 0 ]; then
-        wst_log "adb 连接 $TARGET 失败（请确认 TV 已开启网络 ADB 调试，且端口为 $(get_port "$TARGET")）"
+        wst_log "adb 连接 $TARGET 失败（TV 可能尚未启动完网络 ADB，或端口不为 $(get_port "$TARGET")）"
         save_app_state "connect_fail" "" 0
+        return 1
+    fi
+
+    # Wait until Android finishes booting before trying to launch activities.
+    boot_done=$("$ADB_PATH" -s "$TARGET" shell "getprop sys.boot_completed" </dev/null 2>/dev/null | tr -d '\r\n ')
+    if [ -n "$boot_done" ] && [ "$boot_done" != "1" ]; then
+        wst_log "TV 仍在开机初始化 (sys.boot_completed=$boot_done)，暂缓拉起 $PKG"
+        save_app_state "tv_booting" "" 0
         return 1
     fi
 
@@ -396,17 +589,92 @@ ensure_app() {
         wst_vlog "$PKG 已在运行（前台或后台，PID=${APP_PID:-unknown}），无需拉起"
         save_app_state "running" "$APP_PID" 0
     else
-        wst_vlog "未检测到 $PKG 进程运行，准备拉起"
-        wst_vlog "执行拉起命令: monkey -p $PKG -c android.intent.category.LAUNCHER 1"
-        launch_out=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
-        wst_vlog "monkey 输出: $launch_out"
-        sleep 2
+        # Check if the package is actually installed on the TV before launching.
+        pm_path=$("$ADB_PATH" -s "$TARGET" shell "pm path $PKG" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+        if ! echo "$pm_path" | grep -q "package:"; then
+            pkg_hint=$("$ADB_PATH" -s "$TARGET" shell "pm list packages" </dev/null 2>/dev/null | tr -d '\r' | grep -i "$(printf '%s' "$PKG" | awk -F. '{print $(NF>1?2:1)}')" | head -n 5 | tr '\n' ' ')
+            wst_log "TV 上未找到已安装的包 $PKG（pm path: ${pm_path:-无}；相近包名: ${pkg_hint:-无}）"
+            save_app_state "launch_fail" "" 0
+            return 1
+        fi
+
+        wst_vlog "未检测到 $PKG 进程运行，准备按优先级拉起"
+        tried_comp=""
+        LAUNCH_OUT=""
+        last_am_err=""
+        am_ok=0
+        main_comp="${PKG}/${PKG}.MainActivity"
+
+        # Fast-path priority (no dumpsys/resolve-activity needed if hit):
+        #   1. Saved/cached Activity from wakeuptvapp_activity (auto-populated on save or last success)
+        #   2. Explicit "pkg/activity" in wakeuptvapp_package (if not already covered by #1)
+        #   3. Conventional "<pkg>/<pkg>.MainActivity" (if not already covered by #1/#2)
+        fast_list=""
+        [ -n "$SAVED_ACTIVITY" ] && fast_list="$SAVED_ACTIVITY"
+        if [ -n "$EXPLICIT_COMP" ] && [ "$EXPLICIT_COMP" != "$SAVED_ACTIVITY" ]; then
+            fast_list="${fast_list:+$fast_list }$EXPLICIT_COMP"
+        fi
+        case " $fast_list " in
+            *" $main_comp "*|*" ${PKG}/.MainActivity "*) ;;
+            *) fast_list="${fast_list:+$fast_list }$main_comp" ;;
+        esac
+
+        for comp in $fast_list; do
+            tried_comp="$comp"
+            if try_am_start "$ADB_PATH" "$TARGET" "$comp"; then
+                am_ok=1
+                break
+            fi
+            last_am_err="${comp} => ${LAUNCH_OUT}"
+        done
+
+        # Fallback auto-discovery: resolve-activity & dumpsys package (excluding disabledComponents & fast_list)
+        if [ "$am_ok" -ne 1 ]; then
+            wst_vlog "优先入口未命中，开始自动遍历探测 $PKG 的其他 Activity 入口..."
+            candidates=$(resolve_fallback_candidates "$ADB_PATH" "$TARGET" "$PKG" "$fast_list")
+            for comp in $candidates; do
+                tried_comp="$comp"
+                if try_am_start "$ADB_PATH" "$TARGET" "$comp"; then
+                    am_ok=1
+                    break
+                fi
+                last_am_err="${comp} => ${LAUNCH_OUT}"
+            done
+        fi
+
+        # Last-resort fallback: monkey if every am start candidate failed.
+        if [ "$am_ok" -ne 1 ]; then
+            wst_vlog "所有 am start 候选均未成功，回退尝试 monkey"
+            tried_comp="monkey"
+            LAUNCH_OUT=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LEANBACK_LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+            launch_rc=$?
+            if [ "$launch_rc" -ne 0 ] || echo "$LAUNCH_OUT" | grep -Eq "No activities found|monkey aborted|Error|Exception"; then
+                LAUNCH_OUT=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+            fi
+        fi
+
+        sleep 3
         if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
-            wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown})，进程已在运行"
+            # Persist the working Activity component so future launches use it directly.
+            if [ "$am_ok" -eq 1 ] && [ -n "$tried_comp" ] && [ "$tried_comp" != "monkey" ]; then
+                if [ "$tried_comp" != "$SAVED_ACTIVITY" ]; then
+                    dbus set "wakeuptvapp_activity=$tried_comp"
+                    SAVED_ACTIVITY="$tried_comp"
+                    wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}, 组件=$tried_comp)"
+                else
+                    wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}, 组件=$tried_comp)"
+                fi
+            else
+                wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}${tried_comp:+, 组件=$tried_comp})"
+            fi
             save_app_state "woken" "$APP_PID" 1
         else
-            wst_log "拉起 $PKG 失败：等待 2 秒后仍未检测到进程运行"
-            wst_vlog "拉起失败细节: monkey 输出=$launch_out；请检查包名是否正确、TV 端 adb 调试授权弹窗是否已允许"
+            # If a previously cached Activity failed to launch the process, clear cache so next retry probes cleanly.
+            if [ -n "$SAVED_ACTIVITY" ] && [ "$tried_comp" = "$SAVED_ACTIVITY" ]; then
+                dbus set "wakeuptvapp_activity="
+                SAVED_ACTIVITY=""
+            fi
+            wst_log "拉起 $PKG 失败：等待 3 秒后仍未检测到进程运行（最后组件=${tried_comp:-无}，am错误: ${last_am_err:-无}，输出: ${LAUNCH_OUT:-无输出}）"
             save_app_state "launch_fail" "" 0
             return 1
         fi
@@ -423,7 +691,7 @@ write_env_diag() {
     [ -z "$model" ] && model=$(nvram get productid 2>/dev/null)
     wst_log "==== 环境自检 ===="
     wst_log "路由器: model=${model:-unknown} arch=$(uname -m) kernel=$(uname -r) 插件版本=${VERSION:-unknown}"
-    wst_log "当前配置: enable=$ENABLE target=$TARGET pkg=$PKG ping=${PING_INTERVAL}s app=${INTERVAL}min"
+    wst_log "当前配置: enable=$ENABLE target=$TARGET pkg=$PKG act=${SAVED_ACTIVITY:-自动探测} ping=${PING_INTERVAL}s app=${INTERVAL}min"
     if probe_adb; then
         wst_log "adb 状态: 可用 ($ADB_PATH | $ADB_DETAIL)"
     else

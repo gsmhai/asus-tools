@@ -27,7 +27,7 @@ platform_test() {
 install_now() {
     local PLVER OLD_ENABLE
     PLVER=$(tr -d '\r\n ' < "$DIR/version" 2>/dev/null)
-    [ -z "$PLVER" ] && PLVER="1.0.1"
+    [ -z "$PLVER" ] && PLVER="1.0.2"
 
     # Stop any running daemon and stale adb server before replacing files on upgrade.
     OLD_ENABLE=$(dbus get "${module}_enable")

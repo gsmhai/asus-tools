@@ -178,7 +178,8 @@ function unwrapPayload(resp) {
         verbose: p[17] || "0",
         log_enabled: p[18] || "1",
         tv_first: p[19] || "0",
-        tv_last: p[20] || "0"
+        tv_last: p[20] || "0",
+        saved_activity: p[21] || ""
     };
 }
 
@@ -265,10 +266,10 @@ function setAutoLabel(enabled, hintText) {
         txt.textContent = hintText;
         txt.className = "SimpleNote wst-muted";
     } else if (enabled) {
-        txt.textContent = "已开启（重启后自动监控）";
+        txt.textContent = "已开启（重启后自动打开监控）";
         txt.className = "SimpleNote wst-ok";
     } else {
-        txt.textContent = "已关闭（重启后不自动监控）";
+        txt.textContent = "已关闭（重启后不自动打开监控）";
         txt.className = "SimpleNote wst-muted";
     }
 }
@@ -304,6 +305,10 @@ function renderAppState(s) {
         case "tv_offline":
             text = "TV 离线，等待上线" + (s.app_time ? "（" + s.app_time + "）" : "");
             cls = "SimpleNote wst-muted";
+            break;
+        case "tv_booting":
+            text = "TV 正在开机初始化，等待系统就绪…" + (s.app_time ? "（" + s.app_time + "）" : "");
+            cls = "SimpleNote wst-warn";
             break;
         case "unauthorized":
             text = "等待电视屏幕点击允许调试（unauthorized）" + (s.app_time ? " · " + s.app_time : "");
@@ -401,8 +406,19 @@ function renderState(resp, errDetail, fillInputs, forceScroll) {
             tvEl.textContent = text;
             tvEl.className = "SimpleNote wst-ok";
         } else {
-            tvEl.textContent = "离线（ping 不通）" + (lastClock ? " [最后检测 " + lastClock + "]" : "");
+            tvEl.textContent = "离线（ping 不通）" + (lastClock ? " 最后在线 [" + lastClock + "]" : "");
             tvEl.className = "SimpleNote wst-err";
+        }
+    }
+
+    var actEl = byId("wst-activity");
+    if (actEl) {
+        if (s.saved_activity) {
+            actEl.textContent = s.saved_activity;
+            actEl.className = "SimpleNote wst-ok";
+        } else {
+            actEl.textContent = "未缓存（首次拉起成功后自动保存）";
+            actEl.className = "SimpleNote wst-muted";
         }
     }
 
@@ -679,7 +695,12 @@ function init() {
                                             <th><label for="wst-pkg">目标包名</label></th>
                                             <td>
                                                 <input id="wst-pkg" class="input_ss_table wst-input" type="text" value="com.example.tv" autocomplete="off">
+                                                <span class="wst-hint">填包名（自动探测并缓存入口）或填 包名/Activity</span>
                                             </td>
+                                        </tr>
+                                        <tr>
+                                            <th>已缓存启动入口</th>
+                                            <td><span id="wst-activity" class="SimpleNote wst-muted">未缓存（首次拉起成功后自动保存）</span></td>
                                         </tr>
                                         <tr>
                                             <th><label for="wst-ping-interval">上线检测间隔（秒）</label></th>

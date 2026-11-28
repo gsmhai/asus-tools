@@ -9,10 +9,16 @@
 save_normalized_conf() {
     load_conf
     dbus set "wakeuptvapp_target=$TARGET"
-    dbus set "wakeuptvapp_package=$PKG"
+    dbus set "wakeuptvapp_package=$PKG_RAW"
     dbus set "wakeuptvapp_interval=$INTERVAL"
     dbus set "wakeuptvapp_ping_interval=$PING_INTERVAL"
     dbus set "wakeuptvapp_enable=$ENABLE"
+    # If package explicitly includes an Activity (pkg/Activity), sync it into wakeuptvapp_activity.
+    # Otherwise keep existing cached Activity only when it belongs to current PKG (load_conf already clears mismatched ones).
+    if [ -n "$EXPLICIT_COMP" ]; then
+        SAVED_ACTIVITY="$EXPLICIT_COMP"
+    fi
+    dbus set "wakeuptvapp_activity=$SAVED_ACTIVITY"
 }
 
 # 1. init.d / CLI calls (called synchronously by ks-wan-start.sh).
@@ -128,10 +134,10 @@ case "$2" in
         save_normalized_conf
         if [ "$ENABLE" = "1" ]; then
             stop_daemon
-            wst_log "参数已保存，重启监控服务使新参数生效 (target=$TARGET, pkg=$PKG, ping=${PING_INTERVAL}s, app=${INTERVAL}min)"
+            wst_log "参数已保存，重启监控服务使新参数生效 (target=$TARGET, pkg=$PKG, act=${SAVED_ACTIVITY:-自动探测}, ping=${PING_INTERVAL}s, app=${INTERVAL}min)"
             start_daemon_bg
         else
-            wst_log "参数已保存 (target=$TARGET, pkg=$PKG, ping=${PING_INTERVAL}s, app=${INTERVAL}min，监控服务当前关闭)"
+            wst_log "参数已保存 (target=$TARGET, pkg=$PKG, act=${SAVED_ACTIVITY:-自动探测}, ping=${PING_INTERVAL}s, app=${INTERVAL}min，监控服务当前关闭)"
         fi
         http_response "params_saved"
         ;;
