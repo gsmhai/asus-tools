@@ -237,7 +237,7 @@ function loadLog(forceScroll) {
 
 function setBusy(busy) {
     wstBusy = !!busy;
-    var ids = ["wst-autostart", "wst-log-enabled", "wst-verbose", "wst-enable", "wst-save", "wst-check", "wst-refresh", "wst-clear"];
+    var ids = ["wst-autostart", "wst-log-enabled", "wst-verbose", "wst-enable", "wst-save", "wst-check", "wst-restart", "wst-refresh", "wst-clear"];
     for (var i = 0; i < ids.length; i++) {
         var el = byId(ids[i]);
         if (el) el.disabled = wstBusy;
@@ -593,6 +593,25 @@ function init() {
         });
     };
 
+    byId("wst-restart").onclick = function() {
+        setBusy(true);
+        setActionMsg("正在停止并重启应用…", "wst-muted");
+        byId("wst-app").textContent = "正在停止并重启目标 App…";
+        byId("wst-app").className = "SimpleNote";
+        apiCall("wakeuptvapp_status.sh", [4], {}, function(resp, err) {
+            setBusy(false);
+            renderState(resp, err, false, true);
+            var s = unwrapPayload(resp);
+            if (s && (s.app_code === "woken" || s.app_code === "running")) {
+                setActionMsg("应用已重启" + (s.app_pid ? "（PID " + s.app_pid + "）" : ""), "wst-ok");
+            } else if (s && s.app_code === "tv_offline") {
+                setActionMsg("TV 离线，无法重启应用", "wst-err");
+            } else {
+                setActionMsg("重启应用失败，请查看下方日志", "wst-err");
+            }
+        });
+    };
+
     byId("wst-refresh").onclick = function() {
         setActionMsg("", "");
         refresh(true, true);
@@ -720,6 +739,7 @@ function init() {
                                     <div class="wst-actions">
                                         <button id="wst-save" class="ks_btn" type="button">保存参数</button>
                                         <button id="wst-check" class="ks_btn" type="button">立即检测</button>
+                                        <button id="wst-restart" class="ks_btn" type="button">重启应用</button>
                                         <button id="wst-refresh" class="ks_btn" type="button">刷新状态</button>
                                         <button id="wst-clear" class="ks_btn" type="button">清空日志</button>
                                         <span id="wst-msg" class="wst-msg"></span>

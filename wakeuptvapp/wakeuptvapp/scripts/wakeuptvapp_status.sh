@@ -1,6 +1,6 @@
 #!/bin/sh
 # httpdb status & manual-check endpoint for WakeUpTvApp.
-# $1 = request id (1..8 digits), $2 = action (1=status, 2=check_once, 3=clear_log).
+# $1 = request id (1..8 digits), $2 = action (1=status, 2=check_once, 3=clear_log, 4=restart_app).
 #
 # Regular status refresh (action=1) does NOT repeatedly probe local adb;
 # adb is only checked on service enable / first run / manual check.
@@ -84,6 +84,17 @@ case "$2" in
         mkdir -p /tmp/upload
         : > "$LOG_FILE" 2>/dev/null
         wst_log "日志已清空"
+        emit_snapshot
+        ;;
+    4)
+        restart_app
+        rc=$?
+        if [ "$rc" -eq 2 ] && [ "$(dbus get wakeuptvapp_enable)" = "1" ]; then
+            dbus set wakeuptvapp_enable="0"
+            stop_daemon
+            wst_log "adb 不可用，已自动关闭监控服务"
+            save_app_state "adb_error" "" 0
+        fi
         emit_snapshot
         ;;
     *)

@@ -552,8 +552,103 @@ try_am_start() {
     return 1
 }
 
+# Launch PKG using priority order (cached -> explicit -> MainActivity -> auto-discovery -> monkey).
+# Assumes load_conf, setup_adb_env, probe_adb, adb_connect, and boot_completed checks have succeeded.
+launch_app_now() {
+    local pm_path fast_list candidates comp tried_comp main_comp am_ok pkg_hint last_am_err launch_rc
+
+    # Check if the package is actually installed on the TV before launching.
+    pm_path=$("$ADB_PATH" -s "$TARGET" shell "pm path $PKG" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+    if ! echo "$pm_path" | grep -q "package:"; then
+        pkg_hint=$("$ADB_PATH" -s "$TARGET" shell "pm list packages" </dev/null 2>/dev/null | tr -d '\r' | grep -i "$(printf '%s' "$PKG" | awk -F. '{print $(NF>1?2:1)}')" | head -n 5 | tr '\n' ' ')
+        wst_log "TV 上未找到已安装的包 $PKG（pm path: ${pm_path:-无}；相近包名: ${pkg_hint:-无}）"
+        save_app_state "launch_fail" "" 0
+        return 1
+    fi
+
+    wst_vlog "准备按优先级拉起 $PKG"
+    tried_comp=""
+    LAUNCH_OUT=""
+    last_am_err=""
+    am_ok=0
+    main_comp="${PKG}/${PKG}.MainActivity"
+
+    # Fast-path priority (no dumpsys/resolve-activity needed if hit):
+    #   1. Saved/cached Activity from wakeuptvapp_activity (auto-populated on save or last success)
+    #   2. Explicit "pkg/activity" in wakeuptvapp_package (if not already covered by #1)
+    #   3. Conventional "<pkg>/<pkg>.MainActivity" (if not already covered by #1/#2)
+    fast_list=""
+    [ -n "$SAVED_ACTIVITY" ] && fast_list="$SAVED_ACTIVITY"
+    if [ -n "$EXPLICIT_COMP" ] && [ "$EXPLICIT_COMP" != "$SAVED_ACTIVITY" ]; then
+        fast_list="${fast_list:+$fast_list }$EXPLICIT_COMP"
+    fi
+    case " $fast_list " in
+        *" $main_comp "*|*" ${PKG}/.MainActivity "*) ;;
+        *) fast_list="${fast_list:+$fast_list }$main_comp" ;;
+    esac
+
+    for comp in $fast_list; do
+        tried_comp="$comp"
+        if try_am_start "$ADB_PATH" "$TARGET" "$comp"; then
+            am_ok=1
+            break
+        fi
+        last_am_err="${comp} => ${LAUNCH_OUT}"
+    done
+
+    # Fallback auto-discovery: resolve-activity & dumpsys package (excluding disabledComponents & fast_list)
+    if [ "$am_ok" -ne 1 ]; then
+        wst_vlog "优先入口未命中，开始自动遍历探测 $PKG 的其他 Activity 入口..."
+        candidates=$(resolve_fallback_candidates "$ADB_PATH" "$TARGET" "$PKG" "$fast_list")
+        for comp in $candidates; do
+            tried_comp="$comp"
+            if try_am_start "$ADB_PATH" "$TARGET" "$comp"; then
+                am_ok=1
+                break
+            fi
+            last_am_err="${comp} => ${LAUNCH_OUT}"
+        done
+    fi
+
+    # Last-resort fallback: monkey if every am start candidate failed.
+    if [ "$am_ok" -ne 1 ]; then
+        wst_vlog "所有 am start 候选均未成功，回退尝试 monkey"
+        tried_comp="monkey"
+        LAUNCH_OUT=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LEANBACK_LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+        launch_rc=$?
+        if [ "$launch_rc" -ne 0 ] || echo "$LAUNCH_OUT" | grep -Eq "No activities found|monkey aborted|Error|Exception"; then
+            LAUNCH_OUT=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+        fi
+    fi
+
+    sleep 3
+    if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
+        # Persist the working Activity component so future launches use it directly.
+        if [ "$am_ok" -eq 1 ] && [ -n "$tried_comp" ] && [ "$tried_comp" != "monkey" ]; then
+            if [ "$tried_comp" != "$SAVED_ACTIVITY" ]; then
+                dbus set "wakeuptvapp_activity=$tried_comp"
+                SAVED_ACTIVITY="$tried_comp"
+            fi
+            wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}, 组件=$tried_comp)"
+        else
+            wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}${tried_comp:+, 组件=$tried_comp})"
+        fi
+        save_app_state "woken" "$APP_PID" 1
+        return 0
+    else
+        # If a previously cached Activity failed to launch the process, clear cache so next retry probes cleanly.
+        if [ -n "$SAVED_ACTIVITY" ] && [ "$tried_comp" = "$SAVED_ACTIVITY" ]; then
+            dbus set "wakeuptvapp_activity="
+            SAVED_ACTIVITY=""
+        fi
+        wst_log "拉起 $PKG 失败：等待 3 秒后仍未检测到进程运行（最后组件=${tried_comp:-无}，am错误: ${last_am_err:-无}，输出: ${LAUNCH_OUT:-无输出}）"
+        save_app_state "launch_fail" "" 0
+        return 1
+    fi
+}
+
 ensure_app() {
-    local conn_rc boot_done pm_path fast_list candidates comp tried_comp main_comp am_ok pkg_hint last_am_err launch_rc
+    local conn_rc boot_done
     load_conf
     setup_adb_env
     if ! probe_adb; then
@@ -588,98 +683,11 @@ ensure_app() {
     if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
         wst_vlog "$PKG 已在运行（前台或后台，PID=${APP_PID:-unknown}），无需拉起"
         save_app_state "running" "$APP_PID" 0
-    else
-        # Check if the package is actually installed on the TV before launching.
-        pm_path=$("$ADB_PATH" -s "$TARGET" shell "pm path $PKG" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
-        if ! echo "$pm_path" | grep -q "package:"; then
-            pkg_hint=$("$ADB_PATH" -s "$TARGET" shell "pm list packages" </dev/null 2>/dev/null | tr -d '\r' | grep -i "$(printf '%s' "$PKG" | awk -F. '{print $(NF>1?2:1)}')" | head -n 5 | tr '\n' ' ')
-            wst_log "TV 上未找到已安装的包 $PKG（pm path: ${pm_path:-无}；相近包名: ${pkg_hint:-无}）"
-            save_app_state "launch_fail" "" 0
-            return 1
-        fi
-
-        wst_vlog "未检测到 $PKG 进程运行，准备按优先级拉起"
-        tried_comp=""
-        LAUNCH_OUT=""
-        last_am_err=""
-        am_ok=0
-        main_comp="${PKG}/${PKG}.MainActivity"
-
-        # Fast-path priority (no dumpsys/resolve-activity needed if hit):
-        #   1. Saved/cached Activity from wakeuptvapp_activity (auto-populated on save or last success)
-        #   2. Explicit "pkg/activity" in wakeuptvapp_package (if not already covered by #1)
-        #   3. Conventional "<pkg>/<pkg>.MainActivity" (if not already covered by #1/#2)
-        fast_list=""
-        [ -n "$SAVED_ACTIVITY" ] && fast_list="$SAVED_ACTIVITY"
-        if [ -n "$EXPLICIT_COMP" ] && [ "$EXPLICIT_COMP" != "$SAVED_ACTIVITY" ]; then
-            fast_list="${fast_list:+$fast_list }$EXPLICIT_COMP"
-        fi
-        case " $fast_list " in
-            *" $main_comp "*|*" ${PKG}/.MainActivity "*) ;;
-            *) fast_list="${fast_list:+$fast_list }$main_comp" ;;
-        esac
-
-        for comp in $fast_list; do
-            tried_comp="$comp"
-            if try_am_start "$ADB_PATH" "$TARGET" "$comp"; then
-                am_ok=1
-                break
-            fi
-            last_am_err="${comp} => ${LAUNCH_OUT}"
-        done
-
-        # Fallback auto-discovery: resolve-activity & dumpsys package (excluding disabledComponents & fast_list)
-        if [ "$am_ok" -ne 1 ]; then
-            wst_vlog "优先入口未命中，开始自动遍历探测 $PKG 的其他 Activity 入口..."
-            candidates=$(resolve_fallback_candidates "$ADB_PATH" "$TARGET" "$PKG" "$fast_list")
-            for comp in $candidates; do
-                tried_comp="$comp"
-                if try_am_start "$ADB_PATH" "$TARGET" "$comp"; then
-                    am_ok=1
-                    break
-                fi
-                last_am_err="${comp} => ${LAUNCH_OUT}"
-            done
-        fi
-
-        # Last-resort fallback: monkey if every am start candidate failed.
-        if [ "$am_ok" -ne 1 ]; then
-            wst_vlog "所有 am start 候选均未成功，回退尝试 monkey"
-            tried_comp="monkey"
-            LAUNCH_OUT=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LEANBACK_LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
-            launch_rc=$?
-            if [ "$launch_rc" -ne 0 ] || echo "$LAUNCH_OUT" | grep -Eq "No activities found|monkey aborted|Error|Exception"; then
-                LAUNCH_OUT=$("$ADB_PATH" -s "$TARGET" shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
-            fi
-        fi
-
-        sleep 3
-        if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
-            # Persist the working Activity component so future launches use it directly.
-            if [ "$am_ok" -eq 1 ] && [ -n "$tried_comp" ] && [ "$tried_comp" != "monkey" ]; then
-                if [ "$tried_comp" != "$SAVED_ACTIVITY" ]; then
-                    dbus set "wakeuptvapp_activity=$tried_comp"
-                    SAVED_ACTIVITY="$tried_comp"
-                    wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}, 组件=$tried_comp)"
-                else
-                    wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}, 组件=$tried_comp)"
-                fi
-            else
-                wst_log "拉起 $PKG 成功 (PID=${APP_PID:-unknown}${tried_comp:+, 组件=$tried_comp})"
-            fi
-            save_app_state "woken" "$APP_PID" 1
-        else
-            # If a previously cached Activity failed to launch the process, clear cache so next retry probes cleanly.
-            if [ -n "$SAVED_ACTIVITY" ] && [ "$tried_comp" = "$SAVED_ACTIVITY" ]; then
-                dbus set "wakeuptvapp_activity="
-                SAVED_ACTIVITY=""
-            fi
-            wst_log "拉起 $PKG 失败：等待 3 秒后仍未检测到进程运行（最后组件=${tried_comp:-无}，am错误: ${last_am_err:-无}，输出: ${LAUNCH_OUT:-无输出}）"
-            save_app_state "launch_fail" "" 0
-            return 1
-        fi
+        return 0
     fi
-    return 0
+
+    launch_app_now
+    return $?
 }
 
 write_env_diag() {
@@ -726,5 +734,87 @@ check_once() {
     ensure_app
     rc=$?
     wst_log "==== 手动检测结束 (rc=$rc) ===="
+    return $rc
+}
+
+restart_app() {
+    local host conn_rc boot_done old_pid stop_out wait_s rc
+    load_conf
+    mkdir -p /tmp/upload
+    wst_log "==== 手动重启应用开始 target=$TARGET pkg=$PKG ===="
+
+    host=$(get_host "$TARGET")
+    if ! ping_tv "$host"; then
+        wst_log "TV ping 检测: $host 不通（离线或 IP 不正确），无法重启应用"
+        save_app_state "tv_offline" "" 0
+        wst_log "==== 手动重启应用结束 ===="
+        return 0
+    fi
+    wst_vlog "TV ping 检测: $host 在线 (${PING_MS:-ok})"
+
+    setup_adb_env
+    if ! probe_adb; then
+        wst_log "adb 检查失败 [$ADB_STATE]: $ADB_DETAIL"
+        save_app_state "adb_error" "" 0
+        wst_log "==== 手动重启应用结束 (rc=2) ===="
+        return 2
+    fi
+
+    adb_connect "$ADB_PATH" "$TARGET"
+    conn_rc=$?
+    if [ "$conn_rc" -eq 2 ]; then
+        save_app_state "unauthorized" "" 0
+        wst_log "==== 手动重启应用结束 (rc=1) ===="
+        return 1
+    elif [ "$conn_rc" -ne 0 ]; then
+        wst_log "adb 连接 $TARGET 失败（TV 可能尚未启动完网络 ADB，或端口不为 $(get_port "$TARGET")）"
+        save_app_state "connect_fail" "" 0
+        wst_log "==== 手动重启应用结束 (rc=1) ===="
+        return 1
+    fi
+
+    boot_done=$("$ADB_PATH" -s "$TARGET" shell "getprop sys.boot_completed" </dev/null 2>/dev/null | tr -d '\r\n ')
+    if [ -n "$boot_done" ] && [ "$boot_done" != "1" ]; then
+        wst_log "TV 仍在开机初始化 (sys.boot_completed=$boot_done)，暂缓重启 $PKG"
+        save_app_state "tv_booting" "" 0
+        wst_log "==== 手动重启应用结束 (rc=1) ===="
+        return 1
+    fi
+
+    old_pid=""
+    if app_running "$ADB_PATH" "$TARGET" "$PKG"; then
+        old_pid="$APP_PID"
+        wst_log "正在强行停止 $PKG (当前 PID=${old_pid:-unknown})..."
+    else
+        wst_log "当前未检测到 $PKG 运行，执行 am force-stop 清理后重新拉起..."
+    fi
+
+    stop_out=$("$ADB_PATH" -s "$TARGET" shell "am force-stop $PKG" </dev/null 2>&1 | tr -d '\r' | tr '\n' ' ')
+    wst_vlog "am force-stop $PKG 输出: ${stop_out:-无}"
+    if echo "$stop_out" | grep -Eq "Error:|Exception|Permission Denial"; then
+        wst_log "警告：am force-stop $PKG 返回异常输出: $stop_out"
+    fi
+
+    # Wait for process exit and Android TV media/surface/lock cleanup (~2s settle, up to 4s if lingering).
+    sleep 1
+    wait_s=1
+    while [ "$wait_s" -lt 4 ] && app_running "$ADB_PATH" "$TARGET" "$PKG"; do
+        # If PID already changed, a system/auto-restart mechanism respawned it; break and relaunch foreground.
+        if [ -n "$old_pid" ] && [ -n "$APP_PID" ] && [ "$APP_PID" != "$old_pid" ]; then
+            break
+        fi
+        sleep 1
+        wait_s=$((wait_s + 1))
+    done
+    # Ensure at least 2 seconds total pause so MediaCodec / SurfaceFlinger / file locks finish releasing.
+    if [ "$wait_s" -lt 2 ]; then
+        sleep 1
+        wait_s=$((wait_s + 1))
+    fi
+    wst_vlog "停止完成，已等待 ${wait_s} 秒，开始重新拉起 $PKG"
+
+    launch_app_now
+    rc=$?
+    wst_log "==== 手动重启应用结束 (rc=$rc) ===="
     return $rc
 }
